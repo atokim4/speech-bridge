@@ -6,13 +6,13 @@ from the generator, not from a second model. Sentences are synthesised one by on
 
   pip install piper-tts onnx onnxruntime numpy
   python scripts/timing/make_fixtures.py --voice <dir with en_US-ljspeech-medium.onnx(.json)> --out <dir>
+  python scripts/timing/make_fixtures.py --voice <dir with another voice> --set scripts/timing/heldout.json --out <dir>
 
 Writes <name>.wav (16-bit mono 22050 Hz) and <name>.truth.json per condition (clean, snr20, snr10).
 Nothing here is committed: the voice (public-domain LJSpeech data) is downloaded by the caller.
 """
 import argparse
 import json
-import random
 import wave
 from pathlib import Path
 
@@ -128,20 +128,27 @@ def main() -> None:
     ap.add_argument("--voice", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--set", type=Path, help="JSON with passages/pauses/seed (e.g. heldout.json) instead of the tuning set")
     args = ap.parse_args()
+    passages, pauses, seed, long_run = PASSAGES, PAUSES, args.seed, None
+    if args.set:
+        spec = json.loads(args.set.read_text())
+        passages, pauses, seed, long_run = spec["passages"], spec["pauses"], spec.get("seed", args.seed), spec.get("long_run")
     model = next(args.voice.glob("*.onnx"))
     voice = PiperVoice.load(str(model))
     session = duration_session(model)
     rate = voice.config.sample_rate
-    rng = random.Random(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
 
     pieces, segments, words = [], [], []
     t = 0.8
     pieces.append(np.zeros(int(t * rate), dtype=np.float32))
     k = 0
-    for passage in PASSAGES:
-        for sentence in passage:
+    plan = [[(sentence, None) for sentence in passage] for passage in passages]
+    if long_run:
+        plan.append([(sentence, long_run["pause"]) for sentence in long_run["sentences"]])
+    for passage in plan:
+        for sentence, fixed_pause in passage:
             audio, sentence_words = synth_sentence(voice, session, sentence)
             # The generator's own first/last voiced word edges are the sentence edges.
             seg_start, seg_end = t + sentence_words[0][1], t + sentence_words[-1][2]
@@ -149,7 +156,7 @@ def main() -> None:
             words += [{"word": strip_punct(w), "start": round(t + a, 4), "end": round(t + b, 4)} for w, a, b in sentence_words]
             pieces.append(audio)
             t += len(audio) / rate
-            pause = PAUSES[k % len(PAUSES)]
+            pause = fixed_pause if fixed_pause is not None else pauses[k % len(pauses)]
             k += 1
             pieces.append(np.zeros(int(pause * rate), dtype=np.float32))
             t += int(pause * rate) / rate
@@ -162,7 +169,7 @@ def main() -> None:
     for name, snr in [("clean", None), ("snr20", 20), ("snr10", 10)]:
         signal = clean.copy()
         if snr is not None:
-            noise = np.random.default_rng(args.seed).normal(0, 1, len(signal)).astype(np.float32)
+            noise = np.random.default_rng(seed).normal(0, 1, len(signal)).astype(np.float32)
             noise *= np.sqrt(speech_power / 10 ** (snr / 10)) / noise.std()
             signal = np.clip(signal + noise, -1, 1)
         with wave.open(str(args.out / f"{name}.wav"), "wb") as f:

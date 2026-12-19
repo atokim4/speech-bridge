@@ -276,41 +276,57 @@ the request still succeeds with estimated words, and the reason goes to the acce
 
 ### Timing accuracy (measured locally, no OpenAI involved)
 
-`scripts/timing/make_fixtures.py` builds the test audio with [Piper](https://github.com/rhasspy/piper) (the
-`en_US-ljspeech-medium` voice). The true time of every word comes from the voice model itself: the VITS
-duration tensor (frames per phoneme) is exposed as an extra ONNX output, so the ground truth is what the
-synthesizer actually did, not a guess. 20 sentences, 192 words, 88 s, pauses between sentences cycling through
-0.35-1.4 s, rendered clean and with white noise at 20 dB and 10 dB SNR.
+Test audio comes from [Piper](https://github.com/rhasspy/piper) (`scripts/timing/make_fixtures.py`). The true time
+of every word comes from the voice model itself: the VITS duration tensor (frames per phoneme) is exposed as an
+extra ONNX output, so the ground truth is what the synthesizer actually did, not a guess.
 
-`scripts/timing/measure.ts` runs the full bridge in process against a "perfect ASR" stub: it finds each uploaded
-clip in the fixture by exact sample match and returns the true words inside it. So transcription errors are
-taken out on purpose, and what's left is the bridge's own timing error. Each value is |bridge - truth| over all
-segment edges or all word starts and ends. Three fixture generations (Piper's sampling noise makes each one a
-little different); the table shows the range over the three.
+**Held-out set.** The VAD was developed against one voice (`en_US-ljspeech-medium`) and one set of sentences, so
+those numbers flatter it. The table below is a second set that nothing was tuned on: new sentences
+(`scripts/timing/heldout.json`, 31 sentences, 321 words, about 150 s, including a 35 s stretch read with only
+0.25 s pauses) in two voices the bridge never saw (`en_US-amy-medium`, `en_GB-alan-medium`), clean and with white
+noise at 20 and 10 dB SNR. The labels were hashed and frozen before the first run, and these are the first-run
+numbers.
+
+It runs end to end (`scripts/timing/e2e.py`): `node src/node.ts` as its own process, the official `openai` Python
+SDK as the client with only `base_url` changed, each file sent as WAV and as 64 kbps MP3 (decoded by ffmpeg in the
+bridge). The only stand-in is OpenAI: a local "perfect ASR" server finds each clip the bridge uploads inside the
+original audio (cross-correlation) and answers with the true punctuated text of the words in it. So recognition
+errors are zero by construction, and what's measured is the bridge's own timing. Each value is |bridge - truth|
+over all segment edges or all word starts and ends; ranges are over 2 voices x WAV/MP3.
 
 | audio | segments made (sentences) | segment start MAE | segment end MAE | word MAE, aligned | word MAE, estimated |
 |---|---|---|---|---|---|
-| clean | 17 (20) | 46-48 ms | 48-50 ms | **28-30 ms** (p90 58-65) | 94-117 ms (p90 190-233) |
-| SNR 20 dB | 18-20 (20) | 31-38 ms | 64-74 ms | **28-29 ms** (p90 58-60) | 100-104 ms (p90 207-224) |
-| SNR 10 dB | 23 (20) | 26-30 ms | 152-162 ms | **30-32 ms** (p90 59-63) | 104-131 ms (p90 210-247) |
+| clean | 29-30 (31) | 13-22 ms (p90 30-44) | 92-147 ms (p90 125-210) | **26-29 ms** (p90 58-62) | 107-116 ms (p90 211-232) |
+| SNR 20 dB | 29-30 (31) | 17-28 ms (p90 37-70) | 61-96 ms (p90 95-164) | **26-29 ms** (p90 59-64) | 91-106 ms (p90 196-218) |
+| SNR 10 dB | 29 (31) | 31-36 ms (p90 69-93) | 79-114 ms (p90 168-202) | **29-32 ms** (p90 64-66) | 98-124 ms (p90 215-278) |
+
+The srt and vtt cues have the same edges as the verbose_json segments (checked cue by cue), and
+`/v1/audio/translations` kept every segment.
 
 What this does and doesn't tell you:
 
-- One synthetic English voice reading clean sentences. Real recordings with music, crosstalk or a noisy room will
-  do worse, and I have no number for that.
-- At 10 dB SNR the VAD holds segment ends too long (about 150 ms late on average): noise keeps the band energy
-  above the threshold after the last word. Starts stay tight.
-- Segment counts differ from sentence counts because the planner cuts at pauses, not punctuation: short
-  sentences with short gaps get merged, and noise sometimes splits a sentence.
-- Aligned mode costs CPU: about 10 s of CPU for the 88 s file on 2 threads (Node 22, shared 4-vCPU box), on top of
-  the gpt-transcribe calls.
-- One design choice in the aligner (a word ends at the start of the separator rather than one frame after its
-  last letter) was picked on these fixtures. It moved word MAE from 34 to 29 ms. No constants were tuned.
+- Synthetic English voices reading clean sentences. Real recordings with music, crosstalk or a noisy room will do
+  worse, and I have no number for that.
+- Segment ends are the weak edge. On clean audio they run late (on average 92-147 ms after the last word: the
+  VAD keeps the voice's decay); at 10 dB SNR they come early (70-100 ms before it). Starts stay tight.
+- The 35 s stretch never needed a hard cut at the 30 s cap: the planner split it at the 0.25 s gaps (longest
+  segment 6.8 s). A truly pause-free 30 s+ recording would be cut mid-speech, and that case isn't measured.
+- Aligned mode costs CPU: 18-23 s per 150 s request on 2 threads (Node 22, shared 4-vCPU box) versus about 3 s
+  without it, on top of the gpt-transcribe calls.
+
+**Development set** (`en_US-ljspeech-medium`, 20 sentences, 88 s, in-process with `scripts/timing/measure.ts`;
+the VAD rules were fixed while looking at these, so read them as optimistic): segment start 26-48 ms, end
+48-50 ms clean / 64-74 ms at 20 dB / 152-162 ms at 10 dB, aligned words 28-32 ms, estimated 94-131 ms.
 
 Reproduce:
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install piper-tts onnx onnxruntime numpy
+.venv/bin/pip install openai
+# held-out set, one directory per voice (Piper voice files from huggingface.co/rhasspy/piper-voices)
+.venv/bin/python scripts/timing/make_fixtures.py --voice <dir with en_US-amy-medium.onnx(.json)> --set scripts/timing/heldout.json --out /tmp/heldout/amy
+.venv/bin/python scripts/timing/e2e.py --fixtures /tmp/heldout/amy --ffmpeg "$(command -v ffmpeg)" --aligned --mp3 --json amy.json
+# development set, in process
 .venv/bin/python scripts/timing/make_fixtures.py --voice <dir with en_US-ljspeech-medium.onnx(.json)> --out /tmp/fix
 node scripts/timing/measure.ts /tmp/fix --aligned
 ```

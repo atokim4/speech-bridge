@@ -1,0 +1,52 @@
+{
+ "_note": "Held-out set, written 2026-12-20 before any run on it. Never tune VAD or aligner settings on these files; the tuning set is the PASSAGES list in make_fixtures.py (LJSpeech voice).",
+ "seed": 2027,
+ "pauses": [0.3, 0.75, 1.2, 0.5, 0.65, 2.0, 0.4, 0.85, 1.0, 0.55, 0.3, 1.6],
+ "passages": [
+  [
+   "The train was late again, so we sat on our bags and watched the pigeons.",
+   "Yes.",
+   "A man with a guitar played the same four chords for an hour.",
+   "When the doors finally opened, everyone rushed in at once.",
+   "I lost my ticket somewhere between the bench and the second carriage."
+  ],
+  [
+   "Before you paint a wall, wash it with warm water and a little soap.",
+   "Let it dry overnight.",
+   "Tape the edges, start with the corners, and keep a wet edge as you roll.",
+   "Two thin coats look better than one thick coat.",
+   "Open the windows.",
+   "The smell fades after a day or two."
+  ],
+  [
+   "Our football team trained on a field that flooded every spring.",
+   "The coach made us run laps through the puddles anyway.",
+   "We lost most of our games that year.",
+   "Still, nobody ever missed practice, and the parents brought hot tea in big flasks.",
+   "I remember the steam more than the scores."
+  ],
+  [
+   "Upload the file, choose the language, and press start.",
+   "The progress bar can sit at ninety percent for a while.",
+   "That is normal.",
+   "Long recordings are cut into smaller pieces, and each piece is sent on its own.",
+   "When every piece comes back, the text is stitched together in order.",
+   "If one piece fails, only that piece is retried.",
+   "You can download the result as plain text or as subtitles."
+  ]
+ ],
+ "long_run": {
+  "_note": "One passage read with short pauses only (0.25 s, under the 0.5 s split) so a single voiced stretch runs past 30 s and the bridge must force a cut.",
+  "pause": 0.25,
+  "sentences": [
+   "On the first morning we walked to the lake before breakfast.",
+   "The path went through a pine forest and over a small wooden bridge.",
+   "Someone had carved their initials into the railing years ago.",
+   "Further on, the trees opened up and the water appeared all at once.",
+   "It was completely still, like a sheet of grey glass.",
+   "We skipped stones until our arms were tired and our shoes were wet.",
+   "On the way back my brother found a feather as long as his forearm.",
+   "He kept it in his notebook for the rest of the summer."
+  ]
+ }
+}
