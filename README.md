@@ -190,7 +190,7 @@ sentence. It spends real tokens.
   only the base URL swapped
 
 ffmpeg and the Python SDK are optional: without them those tests are skipped and say why (`FFMPEG=/path` and
-`PYTHON=/path` point at specific ones). CI installs both, and also builds the Docker image and smoke-tests it.
+`PYTHON=/path` point at specific ones).
 
 ## Licenses
 
