@@ -9,8 +9,13 @@ import type { Connect } from "./realtime/socket.ts";
 import { charLength, LEGACY_MODELS, parseJsonBody, parseSpeechRequest, type SpeechRequest } from "./schema.ts";
 import { planSpeed } from "./speed.ts";
 import { resolveVoice, type ResolvedVoice } from "./voices.ts";
+import type { Pcm } from "./transcribe/pcm.ts";
+import { LEGACY_STT_MODELS, MAX_FILE_BYTES, parseTranscriptionForm, type TranscriptionRequest } from "./transcribe/request.ts";
+import { runTranscription, type SttDeps } from "./transcribe/transcribe.ts";
+import type { WordAligner } from "./transcribe/align.ts";
+import { chatTranslator } from "./transcribe/translate.ts";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 const MAX_BODY_BYTES = 256 * 1024;
 /** Headers forwarded to the Realtime handshake; everything else from the caller stays here. */
 const FORWARDED_TO_REALTIME = ["authorization", "openai-organization", "openai-project"];
@@ -21,6 +26,10 @@ export interface Platform {
   connect: Connect;
   encoders: EncoderPlatform;
   fetch: typeof fetch;
+  /** Decodes any container to mono PCM (ffmpeg on Node). Without it, timed transcription takes WAV only. */
+  decodeAudio?: (bytes: Uint8Array, filename: string) => Promise<Pcm>;
+  /** CTC word aligner (Node with onnxruntime-node). Used when SPEECH_BRIDGE_WORD_TIMING=aligned. */
+  aligner?: WordAligner;
   /** One JSON line per request; never includes the input text or the key. */
   log?: (entry: Record<string, unknown>) => void;
 }
@@ -47,9 +56,117 @@ export function createApp(config: BridgeConfig, platform: Platform): Hono {
     return response;
   });
 
+  for (const [path, task] of [["/v1/audio/transcriptions", "transcribe"], ["/v1/audio/translations", "translate"]] as const) {
+    app.post(path, async (c) => {
+      const started = Date.now();
+      const entry: Record<string, unknown> = { path };
+      let response: Response;
+      try {
+        response = await stt(c, task, entry);
+      } catch (error) {
+        response = errorResponse(error);
+        if (error instanceof BridgeError) entry.error = error.code;
+      }
+      if (config.accessLog && platform.log) {
+        platform.log({ ...entry, status: response.status, ms: Date.now() - started });
+      }
+      return response;
+    });
+  }
+
   app.all("/v1/*", (c) => other(c));
   app.all("*", () => errorResponse(new BridgeError(404, "Unknown path. This server speaks the OpenAI API under /v1.",
     { type: "invalid_request_error", code: "unknown_url" })));
+
+  /**
+   * /v1/audio/transcriptions and /v1/audio/translations with the whisper-1 contract. Requests the upstream can
+   * already answer (gpt-transcribe + json, or a model the bridge doesn't know) go through untouched.
+   */
+  async function stt(c: Context, task: "transcribe" | "translate", entry: Record<string, unknown>): Promise<Response> {
+    requireKey(c);
+    const declared = Number(c.req.header("content-length") ?? 0);
+    const limit = MAX_FILE_BYTES + 1024 * 1024;
+    if (declared > limit) throw sttTooLarge(limit);
+    const raw = await c.req.arrayBuffer();
+    if (raw.byteLength > limit) throw sttTooLarge(limit);
+    let form: FormData;
+    try {
+      form = await new Request("http://bridge.local/", { method: "POST", body: raw,
+        headers: { "content-type": c.req.header("content-type") ?? "" } }).formData();
+    } catch {
+      throw invalid("Could not parse multipart form data. Send the audio as multipart/form-data with a 'file' field.",
+        null, "invalid_multipart");
+    }
+    const s = config.stt;
+    const model = form.get("model");
+    const known = typeof model === "string" &&
+      ((LEGACY_STT_MODELS as readonly string[]).includes(model.trim()) || Object.hasOwn(s.modelMap, model.trim()) ||
+        model.trim() === s.upstreamModel);
+    if (task === "transcribe" && typeof model === "string" && model.trim() && !known) {
+      // Not ours (diarize, another vendor's model behind the same base_url): don't validate, just forward.
+      entry.route = "passthrough";
+      return other(c, raw);
+    }
+    const request = parseTranscriptionForm(form, task);
+    const legacy = Object.hasOwn(s.modelMap, request.model);
+    const upstreamModel = legacy ? s.modelMap[request.model]! : request.model;
+    Object.assign(entry, { model: request.model, format: request.responseFormat, bytes_in: request.file.size,
+      granularities: [...request.granularities] });
+
+    const native = request.model === upstreamModel && request.responseFormat === "json" && task === "transcribe";
+    if (native) {
+      entry.route = "passthrough";
+      return other(c, raw);
+    }
+    if (config.route === "upstream-first" && legacy) {
+      const upstream = await tryUpstream(c, c.req.path, raw);
+      if (upstream) {
+        entry.route = "upstream";
+        return upstream;
+      }
+    }
+    entry.route = "bridge";
+    entry.upstream_model = upstreamModel;
+    const upstream = {
+      fetch: platform.fetch, base: config.upstream, headers: forwardedAuth(c), retries: s.retries,
+      maxBackoffMs: s.maxBackoffMs, timeoutMs: s.timeoutMs,
+    };
+    const deps: SttDeps = {
+      upstream,
+      ...(platform.decodeAudio ? { decode: platform.decodeAudio } : {}),
+      ...(platform.aligner && s.wordTiming === "aligned" ? { aligner: platform.aligner } : {}),
+      ...(task === "translate"
+        ? { translate: chatTranslator({ model: s.translateModel, batchSize: s.translateBatch, concurrency: s.concurrency }, upstream) }
+        : {}),
+    };
+    const result = await runTranscription(request as TranscriptionRequest, {
+      upstreamModel, concurrency: s.concurrency, logprobs: s.logprobs, clipPadSec: s.clipPadSec, plan: s.plan,
+    }, deps, c.req.raw.signal);
+    entry.segments = Number(result.headers["x-speech-bridge-segments"] ?? 0);
+    if (result.headers["x-speech-bridge-word-timing"]) entry.word_timing = result.headers["x-speech-bridge-word-timing"];
+    if (result.alignerError) entry.aligner_error = result.alignerError;
+    return new Response(result.body, {
+      status: 200,
+      headers: { "content-type": result.contentType, ...result.headers,
+        ...(task === "translate" ? { "x-speech-bridge-translate-model": s.translateModel } : {}) },
+    });
+  }
+
+  function forwardedAuth(c: Context): Record<string, string> {
+    const headers: Record<string, string> = {};
+    for (const name of FORWARDED_TO_REALTIME) {
+      const value = c.req.header(name);
+      if (value) headers[name] = value;
+    }
+    return headers;
+  }
+
+  function requireKey(c: Context): void {
+    if (!c.req.header("authorization")?.trim()) {
+      throw new BridgeError(401, "You didn't provide an API key. You need to provide your API key in an Authorization " +
+        "header using Bearer auth (i.e. Authorization: Bearer YOUR_KEY).", { type: "invalid_request_error" });
+    }
+  }
 
   async function speech(c: Context, entry: Record<string, unknown>): Promise<Response> {
     const authorization = c.req.header("authorization");
@@ -68,7 +185,7 @@ export function createApp(config: BridgeConfig, platform: Platform): Hono {
     });
 
     if (config.route === "upstream-first") {
-      const upstream = await tryUpstreamSpeech(c, text);
+      const upstream = await tryUpstream(c, "/v1/audio/speech", text);
       if (upstream) {
         entry.route = "upstream";
         return upstream;
@@ -249,8 +366,8 @@ export function createApp(config: BridgeConfig, platform: Platform): Hono {
   }
 
   /** Under route "upstream-first": the real endpoint's answer, or null when it says the model is gone. */
-  async function tryUpstreamSpeech(c: Context, body: string): Promise<Response | null> {
-    const response = await platform.fetch(`${config.upstream}/v1/audio/speech`, {
+  async function tryUpstream(c: Context, path: string, body: string | ArrayBuffer): Promise<Response | null> {
+    const response = await platform.fetch(`${config.upstream}${path}`, {
       method: "POST", headers: forwardHeaders(c.req.raw.headers), body, signal: c.req.raw.signal,
     });
     if (response.ok) return passthrough(response);
@@ -271,7 +388,7 @@ export function createApp(config: BridgeConfig, platform: Platform): Hono {
     return passthrough(response);
   }
 
-  async function other(c: Context): Promise<Response> {
+  async function other(c: Context, consumedBody?: ArrayBuffer): Promise<Response> {
     const url = new URL(c.req.url);
     const target = `${config.upstream}${url.pathname}${url.search}`;
     if (config.otherPaths === "off") {
@@ -283,7 +400,7 @@ export function createApp(config: BridgeConfig, platform: Platform): Hono {
     const hasBody = method !== "GET" && method !== "HEAD";
     const init: RequestInit & { duplex?: "half" } = {
       method, headers: forwardHeaders(c.req.raw.headers), redirect: "manual", signal: c.req.raw.signal,
-      ...(hasBody ? { body: c.req.raw.body, duplex: "half" } : {}),
+      ...(hasBody ? { body: consumedBody ?? c.req.raw.body, duplex: "half" } : {}),
     };
     try {
       return passthrough(await platform.fetch(target, init));
@@ -314,6 +431,9 @@ function cleanResponseHeaders(incoming: Headers): Headers {
 const passthrough = (response: Response) =>
   new Response(response.body, { status: response.status, statusText: response.statusText,
     headers: cleanResponseHeaders(response.headers) });
+
+const sttTooLarge = (limit: number) => new BridgeError(413, `Maximum content size limit (${limit}) exceeded.`,
+  { type: "invalid_request_error", code: "request_too_large" });
 
 const tooLarge = () => new BridgeError(413, `Request body is larger than ${MAX_BODY_BYTES} bytes.`,
   { type: "invalid_request_error", code: "request_too_large" });

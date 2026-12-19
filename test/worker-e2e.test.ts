@@ -4,6 +4,12 @@ import { createServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { echo, startFakeRealtime, type FakeRealtime } from "./helpers/fake-realtime.ts";
 import { FFMPEG, ffmpegDecode } from "./helpers/media.ts";
+import { multipart, pitchTranscriber, startFakeOpenAI, synth, wavOf, type Utterance } from "./helpers/stt.ts";
+
+const STT: Utterance[] = [
+  { start: 0.4, end: 1.9, f0: 130, text: "Workers can cut audio." },
+  { start: 2.8, end: 4.4, f0: 210, text: "Without ffmpeg." },
+];
 
 /**
  * Runs src/worker.ts in workerd (`wrangler dev`, local mode) against the fake Realtime server: the Workers build
@@ -20,15 +26,17 @@ const freePort = () => new Promise<number>((resolve) => {
 
 describe.skipIf(!enabled)("Cloudflare Worker build in workerd", () => {
   let fake: FakeRealtime;
+  let stt: Awaited<ReturnType<typeof startFakeOpenAI>>;
   let child: ChildProcess;
   let base = "";
 
   beforeAll(async () => {
     fake = await startFakeRealtime(echo(1));
+    stt = await startFakeOpenAI(pitchTranscriber(STT));
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;
     child = spawn("node_modules/.bin/wrangler", ["dev", "--port", String(port), "--ip", "127.0.0.1",
-      "--var", `SPEECH_BRIDGE_REALTIME_URL:${fake.url}`, "--show-interactive-dev-session=false"],
+      "--var", `SPEECH_BRIDGE_REALTIME_URL:${fake.url}`, "--var", `SPEECH_BRIDGE_UPSTREAM:${stt.url}`, "--show-interactive-dev-session=false"],
     { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_HIDE_BANNER: "true" },
       detached: true });
     let log = "";
@@ -56,6 +64,22 @@ describe.skipIf(!enabled)("Cloudflare Worker build in workerd", () => {
       }
     }
     await fake?.close();
+    await stt?.close();
+  });
+
+  it("transcribes WAV to whisper verbose_json in pure TS, and says why it can't decode mp3", async () => {
+    const post = (form: FormData) => fetch(`${base}/v1/audio/transcriptions`, { method: "POST",
+      headers: { authorization: "Bearer sk-test" }, body: form });
+    const res = await post(multipart({ model: "whisper-1", response_format: "verbose_json", "timestamp_granularities[]": ["segment", "word"] },
+      { bytes: wavOf(synth(STT, 5)), name: "a.wav" }));
+    expect(res.status).toBe(200);
+    const body = await res.json() as { segments: Array<{ start: number; text: string }>; words: unknown[] };
+    expect(body.segments.map((s) => s.text.trim())).toEqual(STT.map((s) => s.text));
+    expect(body.segments[1]!.start).toBeCloseTo(2.8, 1);
+    expect(body.words).toHaveLength(6);
+    const mp3 = await post(multipart({ model: "whisper-1", response_format: "srt" }, { bytes: new Uint8Array([0xff, 0xfb, 0x90, 0, 1, 2, 3]), name: "a.mp3" }));
+    expect(mp3.status).toBe(400);
+    expect(((await mp3.json()) as { error: { code: string } }).error.code).toBe("unsupported_audio");
   });
 
   const speech = (body: Record<string, unknown>) => fetch(`${base}/v1/audio/speech`, { method: "POST",

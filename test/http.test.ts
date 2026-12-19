@@ -326,7 +326,7 @@ describe("other paths", () => {
   it("serves /healthz", async () => {
     const app = makeApp({});
     const res = await app.fetch(new Request("http://bridge.test/healthz"));
-    expect(await res.json()).toEqual({ ok: true, version: "0.1.0" });
+    expect(await res.json()).toEqual({ ok: true, version: "0.2.0" });
   });
 
   it("404s outside /v1 with an OpenAI-shaped error", async () => {

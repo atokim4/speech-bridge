@@ -1,8 +1,31 @@
 import { LEGACY_MODELS } from "./schema.ts";
+import { LEGACY_STT_MODELS } from "./transcribe/request.ts";
+import { DEFAULT_PLAN, type SegmentPlanOptions } from "./transcribe/vad.ts";
 import { parseVoiceMap, type VoicePolicy } from "./voices.ts";
 
 /** The replacement the deprecations page names for tts-1, tts-1-hd and gpt-4o-mini-tts. */
 export const DEFAULT_REALTIME_MODEL = "gpt-realtime-2.1-mini";
+/** The deprecations page's replacement for whisper-1 and the gpt-4o(-mini)-transcribe family (file transcription). */
+export const DEFAULT_TRANSCRIBE_MODEL = "gpt-transcribe";
+/** Chat model for /v1/audio/translations: the page's replacement for gpt-4o-mini / gpt-4.1-mini, not itself retiring. */
+export const DEFAULT_TRANSLATE_MODEL = "gpt-6-luna";
+
+export interface SttConfig {
+  /** Legacy STT model -> upstream file-transcription model. */
+  modelMap: Record<string, string>;
+  upstreamModel: string;
+  concurrency: number;
+  retries: number;
+  maxBackoffMs: number;
+  timeoutMs: number;
+  logprobs: boolean;
+  clipPadSec: number;
+  plan: SegmentPlanOptions;
+  translateModel: string;
+  translateBatch: number;
+  /** estimated: char-rate words over VAD regions; aligned: CTC forced alignment when the platform has an aligner. */
+  wordTiming: "estimated" | "aligned";
+}
 
 export interface BridgeConfig {
   realtimeUrl: string;
@@ -28,6 +51,7 @@ export interface BridgeConfig {
   mp3Bitrate: number;
   opusBitrate: number;
   accessLog: boolean;
+  stt: SttConfig;
 }
 
 type Env = Record<string, string | undefined>;
@@ -90,5 +114,37 @@ export function loadConfig(env: Env): BridgeConfig {
     mp3Bitrate: Math.round(number(env, "SPEECH_BRIDGE_MP3_KBPS", 64, 8, 160)),
     opusBitrate: Math.round(number(env, "SPEECH_BRIDGE_OPUS_BPS", 32_000, 6_000, 256_000)),
     accessLog: pick(env, "SPEECH_BRIDGE_ACCESS_LOG", ["on", "off"] as const, "on") === "on",
+    stt: loadSttConfig(env),
+  };
+}
+
+function loadSttConfig(env: Env): SttConfig {
+  const upstreamModel = env.SPEECH_BRIDGE_TRANSCRIBE_MODEL?.trim() || DEFAULT_TRANSCRIBE_MODEL;
+  const modelMap: Record<string, string> = Object.fromEntries(LEGACY_STT_MODELS.map((m) => [m, upstreamModel]));
+  for (const pair of (env.SPEECH_BRIDGE_STT_MODEL_MAP ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+    const [from, to, extra] = pair.split("=").map((s) => s.trim());
+    if (!from || !to || extra !== undefined) throw new Error(`SPEECH_BRIDGE_STT_MODEL_MAP: bad pair "${pair}"`);
+    modelMap[from] = to;
+  }
+  const maxSegmentSec = number(env, "SPEECH_BRIDGE_MAX_SEGMENT_SEC", DEFAULT_PLAN.maxSegmentSec, 2, 120);
+  return {
+    modelMap,
+    upstreamModel,
+    concurrency: Math.round(number(env, "SPEECH_BRIDGE_STT_CONCURRENCY", 4, 1, 32)),
+    retries: Math.round(number(env, "SPEECH_BRIDGE_STT_RETRIES", 3, 0, 10)),
+    maxBackoffMs: number(env, "SPEECH_BRIDGE_STT_MAX_BACKOFF_MS", 20_000, 0, 120_000),
+    timeoutMs: number(env, "SPEECH_BRIDGE_STT_TIMEOUT_MS", 120_000, 1, 600_000),
+    logprobs: pick(env, "SPEECH_BRIDGE_STT_LOGPROBS", ["on", "off"] as const, "on") === "on",
+    clipPadSec: number(env, "SPEECH_BRIDGE_CLIP_PAD_MS", 200, 0, 2000) / 1000,
+    plan: {
+      ...DEFAULT_PLAN,
+      maxSegmentSec,
+      splitPauseSec: number(env, "SPEECH_BRIDGE_SPLIT_PAUSE_MS", DEFAULT_PLAN.splitPauseSec * 1000, 50, 5000) / 1000,
+      targetSegmentSec: Math.min(maxSegmentSec,
+        number(env, "SPEECH_BRIDGE_TARGET_SEGMENT_SEC", DEFAULT_PLAN.targetSegmentSec, 1, 120)),
+    },
+    translateModel: env.SPEECH_BRIDGE_TRANSLATE_MODEL?.trim() || DEFAULT_TRANSLATE_MODEL,
+    translateBatch: Math.round(number(env, "SPEECH_BRIDGE_TRANSLATE_BATCH", 40, 1, 200)),
+    wordTiming: pick(env, "SPEECH_BRIDGE_WORD_TIMING", ["estimated", "aligned"] as const, "estimated"),
   };
 }

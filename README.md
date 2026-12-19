@@ -1,37 +1,60 @@
 # speech-bridge
 
-On **January 6, 2027** OpenAI shuts down `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` (every snapshot). The named
-replacement, `gpt-realtime-2.1-mini`, only runs on the Realtime API, and OpenAI's TTS guide says it "isn't a
-supported model for `/v1/audio/speech`". So every app that calls `audio.speech.create` has to be rewritten to a
-WebSocket session, or it stops talking.
+OpenAI is retiring two parts of its audio API, and both break code that works today:
 
-speech-bridge is a small server that keeps the old endpoint alive. It answers `POST /v1/audio/speech` with the old
-request and response contract, runs each call as a Realtime session on `gpt-realtime-2.1-mini`, and encodes the
-PCM it gets back into the format you asked for. Your app changes one setting:
+- **January 6, 2027:** `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` shut down. The named replacement,
+  `gpt-realtime-2.1-mini`, only runs on the Realtime API, and the TTS guide says it "isn't a supported model for
+  `/v1/audio/speech`".
+- **February 26, 2027:** `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `/v1/audio/translations`
+  shut down. The replacement for file transcription, `gpt-transcribe`, accepts `response_format: json` only and
+  returns `{text, languages}`. `timestamp_granularities[]`, `verbose_json`, `srt` and `vtt` are whisper-1 only. Ask
+  `gpt-transcribe` for `verbose_json` and you get a 400. Subtitle tools and anything that needs segment or word
+  times have no direct replacement.
+
+speech-bridge is one small server that keeps the old endpoints alive with the old request and response contracts.
+Your app changes one setting:
 
 ```bash
 OPENAI_BASE_URL=http://localhost:8080/v1   # was https://api.openai.com/v1
 ```
 
-Sources: [OpenAI deprecations](https://platform.openai.com/docs/deprecations) and the
-[text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech) (both re-read 2026-12-19).
-The openai SDKs say the same thing in the `model` docstring of `SpeechCreateParams`.
+| Old call | What the bridge does |
+|---|---|
+| `POST /v1/audio/speech` (tts-1, tts-1-hd, gpt-4o-mini-tts) | One Realtime session on `gpt-realtime-2.1-mini`, PCM encoded to your format |
+| `POST /v1/audio/transcriptions` (whisper-1, gpt-4o(-mini)-transcribe) | VAD cuts the audio at pauses, each piece goes to `gpt-transcribe`, the bridge builds whisper-shaped `verbose_json` (segments, words), `srt`, `vtt`, `json`, `text` |
+| `POST /v1/audio/translations` | Same segments, each text translated to English by a chat model (`gpt-6-luna`) |
+| anything else under `/v1/*` | Proxied to api.openai.com unchanged |
+
+Sources (all re-read 2026-12-19): [deprecations](https://developers.openai.com/api/docs/deprecations),
+[speech-to-text guide](https://developers.openai.com/api/docs/guides/speech-to-text),
+[transcriptions API reference](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create),
+[text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech).
+
+Nothing here has been measured against the live OpenAI API. Every number below comes from local stubs and
+locally generated audio, and each section says how.
 
 ## Run it
 
-Docker (builds straight from this repo):
+Docker (builds straight from this repo, ffmpeg included):
 
 ```bash
 docker build -t speech-bridge https://github.com/atokim4/speech-bridge.git && docker run -p 8080:8080 speech-bridge
+# with the CTC word aligner (adds onnxruntime-node, ~570 MB; the 95 MB model downloads on first use):
+docker build --build-arg WITH_ALIGNER=1 -t speech-bridge:align https://github.com/atokim4/speech-bridge.git
+docker run -p 8080:8080 -e SPEECH_BRIDGE_WORD_TIMING=aligned -v sb-models:/models speech-bridge:align
 ```
 
 Node 22.18 or newer runs the TypeScript directly, no build step:
 
 ```bash
-npm ci --omit=dev && node src/node.ts
+npm ci --omit=dev --omit=optional && SPEECH_BRIDGE_FFMPEG=$(which ffmpeg) node src/node.ts
 ```
 
-Cloudflare Worker (same handler, outbound WebSocket through `fetch()`):
+Drop `--omit=optional` to install onnxruntime-node for aligned word times. ffmpeg is needed to read mp3, m4a,
+ogg, webm and the rest for timed transcription; without it the timed formats take WAV only.
+
+Cloudflare Worker (same handler, outbound WebSocket through `fetch()`; transcription there takes WAV only and has
+estimated word times, since there is no ffmpeg or ONNX runtime):
 
 ```bash
 npm ci && npx wrangler deploy
@@ -44,14 +67,16 @@ per request with model, voice, format, input length, status and timing. It never
 Every other `/v1/*` path is proxied to `api.openai.com` as is (bodies and SSE streams pass through), so the bridge
 can be your whole `base_url`. Set `SPEECH_BRIDGE_OTHER_PATHS=redirect` for a 307 instead, or `off` for a 404.
 
-### Before Jan 6: route upstream-first
+## Speech: tts-1 on Realtime
 
-With `SPEECH_BRIDGE_ROUTE=upstream-first` the bridge sends each speech call to the real endpoint first and only
-switches to Realtime when OpenAI answers that the model is gone (404 `model_not_found`, 410, or a 400 about
+### Before the shutdown: route upstream-first
+
+With `SPEECH_BRIDGE_ROUTE=upstream-first` the bridge sends each speech or whisper-1 call to the real endpoint first
+and only switches over when OpenAI answers that the model is gone (404 `model_not_found`, 410, or a 400 about
 `model`). You can deploy it today with zero change in audio, and it moves over by itself on the day. A 401 or any
 other error comes back unchanged.
 
-## What is the same
+### What is the same
 
 - The request schema: `model`, `input` (up to 4096 characters, counted as code points), `voice` (a name or
   `{ "id": ... }`), `instructions`, `response_format` (`mp3` default, `opus`, `flac`, `wav`, `pcm`, and `aac` with
@@ -66,7 +91,7 @@ other error comes back unchanged.
 - `stream_format=sse` emits `speech.audio.delta` events with base64 audio and ends with `speech.audio.done`
   carrying `usage` (input, output and total tokens summed from the Realtime `response.done` events).
 
-## What does NOT match
+### What does NOT match
 
 Be honest with yourself about these before you point production at it.
 
@@ -89,9 +114,9 @@ Be honest with yourself about these before you point production at it.
 - **Long input.** Text is split at sentence ends into pieces of up to 1200 characters and read as consecutive
   out-of-band responses on one socket, then joined. Piece boundaries can have a slightly different pause than one
   continuous read.
-- **aac.** No permissively licensed AAC encoder runs as wasm, so the default build answers `aac` with a 400 that
-  says so. `docker build --build-arg WITH_FFMPEG=1` adds ffmpeg and AAC (ADTS). ADTS has no gapless info, so
-  AAC files run about 70 ms long.
+- **aac.** No permissively licensed AAC encoder runs as wasm, so `aac` needs ffmpeg: the Docker image has it,
+  while Node without `SPEECH_BRIDGE_FFMPEG`, the Worker and the slim image (`--build-arg WITH_FFMPEG=0`) answer
+  `aac` with a 400 that says so. ADTS has no gapless info, so AAC files run about 70 ms long.
 - **mp3 length.** mp3 is LAME at 64 kbps (MPEG-2 Layer III, 24 kHz). There is no gapless tag yet, so files carry
   LAME's ~50 ms of encoder delay and padding: within 2% from about 3 seconds of audio up, more on short clips.
   wav, pcm, flac and opus are sample-exact.
@@ -105,7 +130,7 @@ Be honest with yourself about these before you point production at it.
 - **Price and latency** are Realtime's, not the Speech API's. Nothing in this repo measures them against the live
   API (see the stub numbers below and `scripts/fidelity-live.ts`).
 
-## Settings
+### Settings
 
 | Variable | Default | |
 |---|---|---|
@@ -123,12 +148,12 @@ Be honest with yourself about these before you point production at it.
 | `SPEECH_BRIDGE_TIMEOUT_MS` / `_IDLE_TIMEOUT_MS` | `120000` / `30000` | Whole call / silence mid-response (504) |
 | `SPEECH_BRIDGE_MP3_KBPS` / `SPEECH_BRIDGE_OPUS_BPS` | `64` / `32000` | |
 | `SPEECH_BRIDGE_UPSTREAM` / `SPEECH_BRIDGE_REALTIME_URL` | api.openai.com | For proxies and tests |
-| `SPEECH_BRIDGE_FFMPEG` | | Path to ffmpeg, enables `aac` (Node only) |
+| `SPEECH_BRIDGE_FFMPEG` | | Path to ffmpeg: `aac` output and non-WAV input for transcription (Node only) |
 | `SPEECH_BRIDGE_ACCESS_LOG` | `on` | |
 
 A malformed setting stops the server at start with a message that names it.
 
-## How it works
+### How it works
 
 ```
 POST /v1/audio/speech
@@ -146,7 +171,7 @@ POST /v1/audio/speech
 The pieces are out-of-band responses, so earlier pieces don't pile up as conversation context the model might
 start replying to.
 
-## Numbers (stub only)
+### Numbers (stub only)
 
 These come from `node scripts/bench-stub.ts`: the fake Realtime server sends 10 s of audio as fast as the socket
 allows, so this is what the bridge itself costs, not OpenAI's latency. Node 22.24, a shared 4-vCPU AMD EPYC box,
@@ -174,27 +199,189 @@ into words on both sides, and none trip. How often the real model drifts is not 
 With a key, `OPENAI_API_KEY=... node scripts/fidelity-live.ts` reads the corpus live and prints the WER per
 sentence. It spends real tokens.
 
+## Transcriptions and translations: whisper-1 on gpt-transcribe
+
+Send the request you send today. `model` can be `whisper-1`, `gpt-4o-transcribe` or `gpt-4o-mini-transcribe`
+(all mapped to `gpt-transcribe`, override with `SPEECH_BRIDGE_STT_MODEL_MAP`):
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8080/v1")
+with open("talk.mp3", "rb") as f:
+    t = client.audio.transcriptions.create(model="whisper-1", file=f, response_format="verbose_json",
+                                           timestamp_granularities=["segment", "word"])
+print(t.segments[0].start, t.words[0].word, t.words[0].start)
+```
+
+### Which route a request takes
+
+- `json` / `text` for a legacy model: one `gpt-transcribe` call with your original file. Nothing is decoded, so it
+  works on Workers for any container.
+- `verbose_json`, `srt`, `vtt`: the timed path below. This also catches `gpt-transcribe` + `verbose_json`, which
+  OpenAI answers with a 400.
+- `gpt-transcribe` + `json`, and models the bridge doesn't know (`gpt-4o-transcribe-diarize`, another vendor's
+  model behind the same base URL): forwarded unchanged.
+- `SPEECH_BRIDGE_ROUTE=upstream-first`: whisper-1 calls go to the real whisper-1 while it still answers, and to
+  the bridge once OpenAI says the model is gone.
+
+### How the timed path works
+
+```
+POST /v1/audio/transcriptions  (whisper-1 multipart)
+  -> validate like whisper-1 (OpenAI error envelope), language -> languages[], temperature accepted and dropped
+  -> decode: WAV in pure TypeScript, anything else through ffmpeg (Node), mono 16 kHz
+  -> band-pass (200-3800 Hz) energy VAD with an adaptive noise floor -> speech regions
+  -> segment planner: split at pauses >= 0.5 s, aim for <= 10 s, hard cap 30 s at the quietest frame
+  -> each segment, padded 0.2 s, as a WAV clip to gpt-transcribe (4 at a time, retries on 408/409/429/5xx
+     with retry-after; 401, 404 and an exhausted 429 come back to you with OpenAI's body and headers)
+  -> segments on the file clock -> verbose_json / srt / vtt
+  -> words: estimated from the VAD regions, or CTC-aligned (opt-in, below)
+/v1/audio/translations: same segments, then the texts go to a chat model in one strict JSON-schema call per
+  40 segments ("exactly N strings"); a wrong count is a 502, never a shifted subtitle
+```
+
+### What the fields mean here
+
+The bridge returns whisper-1's shape: `task`, `language`, `duration`, `text`, `segments[]` with `id`, `seek`,
+`start`, `end`, `text`, `tokens`, `temperature`, `avg_logprob`, `compression_ratio`, `no_speech_prob`, and
+`words[]` with `word`, `start`, `end`. Some of those values can't be the same as whisper's, and none are faked:
+
+| Field | Where it comes from |
+|---|---|
+| `start`, `end` | The VAD segment edges, not a model |
+| `text` | gpt-transcribe on that segment's clip |
+| `language` | Your `language` hint, else the majority of gpt-transcribe's `languages[0]` over the segments, as whisper's full lowercase name (`english`) |
+| `tokens` | Always `[]`. There are no whisper token ids |
+| `temperature` | `0` |
+| `avg_logprob` | Mean of gpt-transcribe's `include[]=logprobs` for the segment, `null` if it sent none |
+| `compression_ratio` | whisper's own formula (UTF-8 bytes / zlib bytes) on the segment text |
+| `no_speech_prob` | Share of quiet VAD frames in the segment. A signal level, not a model probability |
+| `words` | Estimated or aligned, and the `x-speech-bridge-word-timing` header says which |
+
+### Word timestamps
+
+Two modes, set with `SPEECH_BRIDGE_WORD_TIMING`:
+
+- **`estimated`** (default, runs everywhere): words are spread over the voiced parts of their segment in
+  proportion to their length. No model.
+- **`aligned`** (Node with onnxruntime-node): CTC forced alignment. Each segment's audio goes through an int8
+  wav2vec2-base-960h model (95 MB, downloaded on first use to `SPEECH_BRIDGE_MODEL_DIR`, sha256-checked), and a
+  Viterbi pass in TypeScript finds where each letter of gpt-transcribe's text sits in the audio. A word ends where
+  the model's word-separator starts. The model knows English letters only, so other languages and translations
+  stay estimated. Digits are spelled out for the aligner ("42" -> FORTY TWO), and words it can't spell at all get
+  the gap between their neighbours.
+
+Responses say `x-speech-bridge-word-timing: aligned`, `estimated` or `mixed`. If the runtime or model can't load,
+the request still succeeds with estimated words, and the reason goes to the access log.
+
+### Timing accuracy (measured locally, no OpenAI involved)
+
+`scripts/timing/make_fixtures.py` builds the test audio with [Piper](https://github.com/rhasspy/piper) (the
+`en_US-ljspeech-medium` voice). The true time of every word comes from the voice model itself: the VITS
+duration tensor (frames per phoneme) is exposed as an extra ONNX output, so the ground truth is what the
+synthesizer actually did, not a guess. 20 sentences, 192 words, 88 s, pauses between sentences cycling through
+0.35-1.4 s, rendered clean and with white noise at 20 dB and 10 dB SNR.
+
+`scripts/timing/measure.ts` runs the full bridge in process against a "perfect ASR" stub: it finds each uploaded
+clip in the fixture by exact sample match and returns the true words inside it. So transcription errors are
+taken out on purpose, and what's left is the bridge's own timing error. Each value is |bridge - truth| over all
+segment edges or all word starts and ends. Three fixture generations (Piper's sampling noise makes each one a
+little different); the table shows the range over the three.
+
+| audio | segments made (sentences) | segment start MAE | segment end MAE | word MAE, aligned | word MAE, estimated |
+|---|---|---|---|---|---|
+| clean | 17 (20) | 46-48 ms | 48-50 ms | **28-30 ms** (p90 58-65) | 94-117 ms (p90 190-233) |
+| SNR 20 dB | 18-20 (20) | 31-38 ms | 64-74 ms | **28-29 ms** (p90 58-60) | 100-104 ms (p90 207-224) |
+| SNR 10 dB | 23 (20) | 26-30 ms | 152-162 ms | **30-32 ms** (p90 59-63) | 104-131 ms (p90 210-247) |
+
+What this does and doesn't tell you:
+
+- One synthetic English voice reading clean sentences. Real recordings with music, crosstalk or a noisy room will
+  do worse, and I have no number for that.
+- At 10 dB SNR the VAD holds segment ends too long (about 150 ms late on average): noise keeps the band energy
+  above the threshold after the last word. Starts stay tight.
+- Segment counts differ from sentence counts because the planner cuts at pauses, not punctuation: short
+  sentences with short gaps get merged, and noise sometimes splits a sentence.
+- Aligned mode costs CPU: about 10 s of CPU for the 88 s file on 2 threads (Node 22, shared 4-vCPU box), on top of
+  the gpt-transcribe calls.
+- One design choice in the aligner (a word ends at the start of the separator rather than one frame after its
+  last letter) was picked on these fixtures. It moved word MAE from 34 to 29 ms. No constants were tuned.
+
+Reproduce:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install piper-tts onnx onnxruntime numpy
+.venv/bin/python scripts/timing/make_fixtures.py --voice <dir with en_US-ljspeech-medium.onnx(.json)> --out /tmp/fix
+node scripts/timing/measure.ts /tmp/fix --aligned
+```
+
+### What does NOT match whisper-1
+
+- **Cost and request count.** One gpt-transcribe call per segment (17-23 for the 88 s fixture), each with 0.2 s
+  of padding either side, so you pay for a little more audio than the file has. `json`/`text` stay at one call.
+- **Text.** Each segment is transcribed without the others as context, so the wording at a cut can differ from a
+  whole-file transcript. Your `prompt` goes with every segment.
+- **Segments** are cut at pauses by a VAD, not by whisper's decoder, so they won't line up with what whisper-1
+  returned for the same file. Speech with no pause longer than 0.5 s gets a cut at the quietest point before 30 s.
+- **Translations** are gpt-transcribe text translated by a chat model (`SPEECH_BRIDGE_TRANSLATE_MODEL`, default
+  `gpt-6-luna`), not a speech translation model. OpenAI's own replacement for `/v1/audio/translations` is
+  `gpt-realtime-translate` on `/v1/realtime/translations`, a streaming WebSocket that returns no timestamps. The
+  bridge doesn't use it yet.
+- **Diarization** (`gpt-4o-transcribe-diarize`) is passed through untouched, not bridged.
+- **Workers** take WAV only for the timed formats and give estimated words.
+
+### Settings (transcription)
+
+| Variable | Default | |
+|---|---|---|
+| `SPEECH_BRIDGE_TRANSCRIBE_MODEL` | `gpt-transcribe` | Upstream model for every legacy STT name |
+| `SPEECH_BRIDGE_STT_MODEL_MAP` | | e.g. `whisper-1=gpt-transcribe` |
+| `SPEECH_BRIDGE_STT_CONCURRENCY` | `4` | Segment uploads in flight |
+| `SPEECH_BRIDGE_STT_RETRIES` / `_MAX_BACKOFF_MS` / `_TIMEOUT_MS` | `3` / `20000` / `120000` | Per segment |
+| `SPEECH_BRIDGE_STT_LOGPROBS` | `on` | Ask for logprobs to fill `avg_logprob` |
+| `SPEECH_BRIDGE_SPLIT_PAUSE_MS` | `500` | Pause that ends a segment |
+| `SPEECH_BRIDGE_TARGET_SEGMENT_SEC` / `SPEECH_BRIDGE_MAX_SEGMENT_SEC` | `10` / `30` | Soft and hard segment length |
+| `SPEECH_BRIDGE_CLIP_PAD_MS` | `200` | Audio added either side of each clip |
+| `SPEECH_BRIDGE_TRANSLATE_MODEL` / `_BATCH` | `gpt-6-luna` / `40` | Chat model for translations |
+| `SPEECH_BRIDGE_WORD_TIMING` | `estimated` | `aligned` = CTC aligner (Node + onnxruntime-node) |
+| `SPEECH_BRIDGE_MODEL_DIR` | `~/.cache/speech-bridge` | Where the aligner model is kept |
+| `SPEECH_BRIDGE_ALIGNER_THREADS` | `2` | ONNX intra-op threads |
+| `SPEECH_BRIDGE_ALIGNER_URL` / `_SHA256` | pinned Hugging Face revision | Mirror the model yourself |
+
 ## Tests
 
-`npm test` runs 216 vitest tests (Node 22.18+). What they cover:
+`npm test` runs 261 vitest tests (Node 22.18+). What they cover:
 
-- the old request contract, one case per param and error, over plain objects and over HTTP
+- the old request contracts, one case per param and error, over plain objects and over HTTP
 - a fake Realtime WebSocket server for completed, incomplete, failed, error event, rate limit, closed socket,
   idle timeout, overall timeout, bad frames, handshake 401/429/503 and client abort
 - encoder round trips: FLAC decodes bit-exact in ffmpeg, Ogg Opus decodes through libopus with the exact length
   and pitch, mp3 and aac within 2% in ffmpeg, WSOLA keeps pitch at 0.5x to 2.67x and gives the same output (within 1 LSB) for
   any chunk size
-- streaming, SSE event shapes, proxying, upstream-first fallback
-- the Worker build running in workerd (`wrangler dev`) against the fake server
-- drop-in: the official `openai` npm SDK and `openai` Python SDK calling `audio.speech.create` unchanged, with
-  only the base URL swapped
+- streaming, SSE event shapes, proxying, upstream-first fallback for speech and transcription
+- transcription: WAV and ffmpeg decode, VAD edges within 40 ms on synthetic speech, segment planning and the 30 s
+  cap, whisper srt/vtt, compression_ratio equal to Python's zlib, retries on 429 with `retry-after`, 401/404
+  passthrough, the concurrency limit, silence, a translation reply with the wrong count (502)
+- a regression test for the clipy#1006 shape: `verbose_json` + `timestamp_granularities[]` sent to `gpt-transcribe`
+  is a 400 from the stub (as documented), and the same request through the bridge is a 200 whisper body
+- CTC forced alignment on hand-built emission matrices (exact frames, repeated letters, too-short audio, words the
+  vocab can't spell), model download with sha256 check and cache reuse, the aligned/estimated fallbacks
+- the Worker build running in workerd (`wrangler dev`) against the fake servers, speech and WAV transcription
+- drop-in: the official `openai` npm SDK (7.79.0) and `openai` Python SDK (3.74.1) calling `audio.speech.create`,
+  `audio.transcriptions.create` and `audio.translations.create` unchanged, with only the base URL swapped. The
+  SDKs parse `verbose_json` into their own `TranscriptionVerbose` / `TranslationVerbose` types and return `srt` /
+  `vtt` / `text` as strings.
 
-ffmpeg and the Python SDK are optional: without them those tests are skipped and say why (`FFMPEG=/path` and
-`PYTHON=/path` point at specific ones).
+ffmpeg, the Python SDK and the aligner model are optional: without them those tests are skipped and say why
+(`FFMPEG=/path`, `PYTHON=/path`, and `SPEECH_BRIDGE_MODEL_DIR` holding the model). Tests never download anything.
 
 ## Licenses
 
 MIT for this code. mp3 encoding uses `mp3.wasm` from the MIT-licensed
 [wasm-media-encoders](https://github.com/arseneyr/wasm-media-encoders) package, which is LAME, itself LGPL. It is
 loaded unmodified as a separate wasm module. Opus uses `opus.wasm` from [@evan/opus](https://github.com/evanwashere/opus)
-(MIT), built from libopus (BSD-3-Clause).
+(MIT), built from libopus (BSD-3-Clause). The optional word aligner runs an int8 ONNX export
+([onnx-community/wav2vec2-base-960h-ONNX](https://huggingface.co/onnx-community/wav2vec2-base-960h-ONNX)) of
+[facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h) (Apache-2.0) on
+[onnxruntime-node](https://github.com/microsoft/onnxruntime) (MIT). The model is not in this repo; it is downloaded
+from that pinned revision on first use and checked against its sha256.
