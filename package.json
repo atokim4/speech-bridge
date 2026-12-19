@@ -1,0 +1,33 @@
+{
+  "name": "speech-bridge",
+  "version": "0.1.0",
+  "description": "Drop-in /v1/audio/speech server that runs tts-1 / tts-1-hd / gpt-4o-mini-tts calls on the OpenAI Realtime API after the 2027-01-06 shutdown",
+  "type": "module",
+  "license": "MIT",
+  "author": "Sunnatulla E",
+  "engines": { "node": ">=22.18" },
+  "bin": { "speech-bridge": "./src/node.ts" },
+  "scripts": {
+    "start": "node src/node.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "worker:build": "wrangler deploy --dry-run --outdir dist-worker",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@evan/opus": "1.0.3",
+    "@hono/node-server": "2.1.13",
+    "hono": "5.0.3",
+    "wasm-media-encoders": "0.7.0",
+    "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@types/node": "22.20.5",
+    "@types/ws": "8.18.2",
+    "openai": "7.79.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.176.0"
+  }
+}

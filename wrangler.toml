@@ -1,0 +1,14 @@
+name = "speech-bridge"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = true
+
+[vars]
+# Every SPEECH_BRIDGE_* setting from the README works here too. Keys are never configured: the caller's
+# Authorization header is forwarded to OpenAI as is.
+SPEECH_BRIDGE_OTHER_PATHS = "proxy"
