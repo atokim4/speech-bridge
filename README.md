@@ -33,6 +33,48 @@ Sources (all re-read 2026-12-19): [deprecations](https://developers.openai.com/a
 Nothing here has been measured against the live OpenAI API. Every number below comes from local stubs and
 locally generated audio, and each section says how.
 
+## Which apps can be moved with a setting
+
+Ten open-source apps, picked before any test ran. For nine of them the app's own unedited code sent its speech
+request to this bridge, with [a local stand-in for OpenAI](scripts/apps/standin.ts) behind it. The tenth had none
+to send. **None of this ran against OpenAI
+itself.** Tested 2026-12-30.
+
+| App, version | Setting to move | Result |
+|---|---|---|
+| Open WebUI 0.14.3 | `AUDIO_TTS_OPENAI_API_BASE_URL` on the first start, the admin audio settings after that | Works by setting |
+| LibreChat 0.9.0 | `speech.tts.openai.url` in `librechat.yaml`, the full `.../v1/audio/speech` address, plus `allowedAddresses` if it is private | Works by setting (its TTS service with this config passed in code, not the whole app) |
+| n8n 2.50.22 | "Base URL" in the OpenAI credential | Works by setting |
+| Vercel AI SDK, `ai` 7.1.23 with `@ai-sdk/openai` 4.0.145 | `OPENAI_BASE_URL` | Works by setting |
+| dapr-agents 1.3.0 | `OPENAI_BASE_URL` | Works by setting |
+| LiteLLM 1.116.0 | `OPENAI_BASE_URL` | Works by setting (the Python SDK, not the proxy server) |
+| AnythingLLM 1.21.0 | `TTS_PROVIDER=generic-openai`, `TTS_OPEN_AI_COMPATIBLE_ENDPOINT`, `TTS_OPEN_AI_COMPATIBLE_KEY` | Works by setting (its TTS module) |
+| Pipecat 1.19.0 | `base_url=` on `OpenAITTSService` | Works by setting |
+| Home Assistant 2026.12.4 | `OPENAI_BASE_URL` in the server's environment, there is no field in the UI | Works by setting |
+| LangChain (`langchain-openai` 1.8.11, `langchain-community` 0.4.2, `@langchain/openai` 1.9.1) | none | Read, not run: I found no OpenAI speech call of its own |
+
+"Works" means the audio decoded in ffmpeg and was within 5% of the length the stand-in spoke, for a 93-character
+sentence (+0.8% as mp3) and a 19-character one (+4.3% as mp3). Pipecat asks for pcm and was exact. The mp3 extra is
+the encoder delay described under "What does NOT match", so a clip under a second goes past 5%. Pointed at a
+404 `model_not_found` instead of the bridge, all nine failed.
+
+Things that can trip you up:
+
+- **Open WebUI** by default stores the address in its database on the first start and ignores the environment
+  variable from then on. Changing it through the admin settings API worked.
+- **LibreChat** answers 500 with "SSRF protection" in its log for a private address until `host:port` is listed
+  under `speech.tts.allowedAddresses`.
+- **`OPENAI_BASE_URL` moves every OpenAI call** the process makes, chat included. The bridge passes those on.
+
+Look for a newer version of your app before you run a bridge. From reading the code: AnythingLLM
+1.21.0's own `openai` provider already speaks through Realtime, Pipecat has `OpenAIRealtimeTTSService`, Open WebUI
+0.14.3 has an `openai-realtime` engine, and Home Assistant's dev branch has moved to `gpt-realtime-2.1-mini`.
+I only tried to run Pipecat's, once against the stand-in. It gave no audio and I didn't find out why.
+
+The drivers are in [`scripts/apps`](scripts/apps). Start `node scripts/apps/standin.ts`, start the bridge with
+`SPEECH_BRIDGE_REALTIME_URL` and `SPEECH_BRIDGE_UPSTREAM` set to the two addresses it prints, then run a driver
+against an installed copy of the app.
+
 ## Run it
 
 Docker (builds straight from this repo, ffmpeg included):
